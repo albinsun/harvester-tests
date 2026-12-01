@@ -1,0 +1,5 @@
+# Standalone chart tool; do not add these to the cluster test dependencies.
+plotly==6.8.0
+# Bound Plotly's transitive dependency to preserve Python 3.8/3.9 compatibility.
+narwhals==1.42.1
+packaging==26.0
