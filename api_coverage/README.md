@@ -1,8 +1,8 @@
 # OpenAPI API inventory
 
 Generate an interactive seven-layer Sunburst from a local OpenAPI 3.0.x JSON
-document or an HTTP(S) JSON URL. This inventories **document-defined operations**;
-it does not verify a cluster or measure test coverage.
+document or an HTTP(S) JSON URL. This inventories **document-defined operations**
+and can show static operation coverage; it does not verify a cluster or run E2E tests.
 
 ## Install
 
@@ -50,6 +50,16 @@ fragments are redacted when displaying Source. This does not sanitize arbitrary
 secrets in URL path segments or in document content. Use JSON URLs, not Swagger UI
 pages; authentication options and API discovery are outside this tool's scope.
 
+## Static operation coverage
+
+Run with `--scan-tests` to analyze E2E test source. The summary above the chart
+shows matched operations / all document operations (percentage), counting each
+HTTP method and original path template pair once. Only matched outer-ring HTTP
+method sectors are pale yellow; inner sectors and unmatched methods keep their
+group colors. Hover shows the matching ratio for the selected sector, while the
+summary stays global when focusing on a branch. A static match is not evidence
+that the test ran. Without `--scan-tests`, no coverage summary or colors are shown.
+
 ## Seven layers
 
 | Layer | Values |
@@ -91,7 +101,9 @@ Stdout reports Reading file / Fetching URL, Parsing, Plotting, then Plotted only
 after export succeeds. The final summary contains Title, Version, OpenAPI, Source,
 Output, total Groups/Unique resources/Resource nodes, and a per-group table with
 Prefix, Group, API versions, Unique resources and Resource nodes columns.
-It does not list individual paths/methods or report Paths/Operations totals.
+Without `--scan-tests`, it does not list individual paths/methods or report
+Paths/Operations totals. With scanning enabled, it adds static coverage totals
+and a separate list of resolved operations outside the OpenAPI document.
 Errors go to stderr with a nonzero exit status; unrecoverable exceptions stop
 execution. No final success summary is printed after a failed stage.
 

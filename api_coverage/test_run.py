@@ -11,6 +11,7 @@ from urllib.error import HTTPError, URLError
 import pytest
 
 from api_coverage import run
+from api_coverage.operation_scan import Evidence, ScanResult, Site
 
 
 @pytest.fixture
@@ -379,6 +380,95 @@ def test_build_figure_weights_colors_and_ids(openapi_spec):
         "List widgets" in node[2] and "Operation ID: list" in node[2]
         for node in nodes.values()
     )
+
+
+@pytest.fixture
+def widget_coverage(openapi_spec):
+    """Two source call sites match the same operation."""
+    source = "harvester_e2e_tests/test_widgets.py"
+    evidence = {
+        Evidence(f"{source}::test_widgets", "call", (Site(source, n),)) for n in (2, 3)
+    }
+    return ScanResult(
+        matched={("GET", "/api/v1/widgets"): evidence},
+        outside={},
+        unresolved={},
+        source_digest="",
+        test_count=1,
+        total=len(run.extract_operations(openapi_spec)),
+    )
+
+
+@pytest.mark.parametrize("has_matches", [True, False])
+def test_build_figure_coverage_color_for_matches(
+    openapi_spec, widget_coverage, has_matches
+):
+    """Coverage changes only the colors of the matched HTTP method leaves.
+
+    Steps: Compare figures with and without static coverage, including zero matches.
+    Expected Result: Only matched leaves turn yellow; multiple calls count once.
+    """
+    if not has_matches:
+        widget_coverage.matched.clear()
+    operations = run.extract_operations(openapi_spec)
+    plain = run.build_figure(operations).data[0]
+    scanned = run.build_figure(operations, widget_coverage).data[0]
+    for field in ("ids", "parents", "labels", "values"):
+        assert scanned[field] == plain[field]
+    matched = next(
+        op.layers
+        for op in operations
+        if (op.method, op.path) == ("GET", "/api/v1/widgets")
+    )
+    for node_id, value, color, original, hover in zip(
+        scanned.ids,
+        scanned.values,
+        scanned.marker.colors,
+        plain.marker.colors,
+        scanned.hovertext,
+    ):
+        node = tuple(json.loads(node_id))
+        assert color == ("#FDE68A" if has_matches and node == matched else original)
+        hits = int(has_matches and node == matched[: len(node)])
+        assert hover.endswith(f"Static matches: {hits}/{value}")
+
+
+@pytest.mark.parametrize("mode", ["matched", "zero", "off"])
+def test_chart_coverage_summary_above_sunburst(
+    openapi_spec, widget_coverage, tmp_path, mode
+):
+    """The scan-only chart summary is visible before the Sunburst.
+
+    Steps: Write HTML with one match, zero matches, or no scan result.
+    Expected Result: Scan totals and legend precede the chart; no scan shows neither.
+    """
+    coverage = None if mode == "off" else widget_coverage
+    if mode == "zero":
+        widget_coverage.matched.clear()
+    operations = run.extract_operations(openapi_spec)
+    figure = run.build_figure(operations, coverage)
+    output = tmp_path / "chart.html"
+    run.write_chart(
+        figure,
+        openapi_spec,
+        "source",
+        output,
+        run.summarize_resources(operations),
+        coverage,
+    )
+    html = output.read_text(encoding="utf-8")
+    panel_start = html.index('<section class="panel chart">')
+    plot_start = html.index('<div id="api-chart"')
+    before_plot = html[panel_start:plot_start]
+    if mode == "off":
+        assert '<div class="chart-summary">' not in before_plot
+        assert "Static operation coverage" not in html
+    else:
+        expected = "1/6 (16.7%)" if mode == "matched" else "0/6 (0.0%)"
+        assert f"<strong>Static operation coverage: {expected}</strong>" in before_plot
+        assert 'class="match-swatch"' in before_plot
+        assert "background:#FDE68A" in html
+        assert "Tests were not executed." in before_plot
 
 
 def test_extract_operations_current_document():

@@ -1,4 +1,5 @@
 import argparse
+import hashlib
 import json
 import re
 from collections import Counter
@@ -21,6 +22,7 @@ OPENAPI_HTTP_METHODS = (
     "trace",
 )
 URL_TIMEOUT = 30
+STATIC_MATCH_COLOR = "#FDE68A"
 LAYERS = (
     "API prefix",
     "Group",
@@ -258,7 +260,7 @@ def summarize_resources(operations):
     ]
 
 
-def build_figure(operations):
+def build_figure(operations, coverage=None):
     """Create a full-depth chart; operation leaves weigh one, branches sum leaves."""
     import plotly.graph_objects as go
     from plotly.colors import qualitative
@@ -301,6 +303,16 @@ def build_figure(operations):
                     f"Operation ID: {escape(operation.operation_id or '(not provided)')}"
                 )
 
+    if coverage is not None:
+        hits = Counter()
+        for operation in operations:
+            if (operation.method, operation.path) in coverage.matched:
+                nodes[operation.layers]["color"] = STATIC_MATCH_COLOR
+                for depth in range(len(LAYERS) + 1):
+                    hits[operation.layers[:depth]] += 1
+        for key, node in nodes.items():
+            node["hover"] += f"<br>Static matches: {hits[key]}/{node['value']}"
+
     def node_id(key):
         return json.dumps(key, ensure_ascii=True)
 
@@ -332,7 +344,54 @@ def build_figure(operations):
     return figure
 
 
-def write_chart(figure, spec, source, output, stats):
+def scan_sections(coverage):
+    """Render evidence separately from Plotly's document-only hierarchy."""
+    if coverage is None:
+        return ""
+
+    def table(entries, headings):
+        rows = []
+        for key, evidence in sorted(entries.items()):
+            cells = "".join(f"<td>{escape(value)}</td>" for value in key)
+            details = "".join(
+                f"<li>{escape(item.test)} ({escape(item.phase)}): "
+                + " → ".join(escape(f"{site.file}:{site.line}") for site in item.chain)
+                + (
+                    "; template: "
+                    + ", ".join(escape(f"{s.file}:{s.line}") for s in item.templates)
+                    if item.templates
+                    else ""
+                )
+                + "</li>"
+                for item in sorted(evidence)[:5]
+            )
+            rows.append(
+                f"<tr>{cells}<td><details><summary>{len(evidence)} evidence entries"
+                f"</summary><ul>{details}</ul></details></td></tr>"
+            )
+        if not rows:
+            return "<p>None found.</p>"
+        headers = "".join(f"<th>{heading}</th>" for heading in headings)
+        return (
+            f"<table><thead><tr>{headers}<th>Source evidence</th></tr></thead>"
+            f"<tbody>{''.join(rows)}</tbody></table>"
+        )
+
+    unresolved = sum(len(items) for items in coverage.unresolved.values())
+    return f"""<section class="panel scan"><h2>{escape(coverage.summary)}</h2>
+<p>Operations without a static match may be outside the scanner's supported Python patterns.
+Evidence previews show up to five entries.</p>
+<p>Test definitions analyzed: {coverage.test_count}.</p>
+{table(coverage.matched, ("Method", "OpenAPI path template"))}</section>
+<section class="panel scan">
+<h2>Out of scope — not in this OpenAPI document ({len(coverage.outside)})</h2>
+<p>Excluded from the chart and coverage. This does not imply the server rejects the request.</p>
+{table(coverage.outside, ("Method", "Path template"))}</section>
+<section class="panel scan"><h2>Unresolved ({unresolved} evidence entries)</h2>
+{table(coverage.unresolved, ("Reason",))}</section>"""
+
+
+def write_chart(figure, spec, source, output, stats, coverage=None):
     """Export a self-contained HTML document, overwriting an existing destination."""
     title = escape(spec.get("info", {}).get("title", "OpenAPI document"))
     version = escape(spec.get("info", {}).get("version", "(not provided)"))
@@ -350,6 +409,13 @@ def write_chart(figure, spec, source, output, stats):
         div_id="api-chart",
         default_height="min(90vw, 1000px)",
     )
+    chart_summary = ""
+    if coverage is not None:
+        chart_summary = f"""<div class="chart-summary">
+<strong>{escape(coverage.summary)}</strong>
+<p class="hint"><span class="match-swatch" aria-hidden="true"></span>
+Pale yellow marks methods matched by source analysis. Tests were not executed.</p>
+</div>"""
     html = f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -364,6 +430,11 @@ h1{{margin:8px 0 16px;font-size:30px}} .eyebrow{{color:#64748b;letter-spacing:2p
 table{{border-collapse:collapse;width:100%;margin-top:16px}}
 th,td{{padding:12px;text-align:left;border-bottom:1px solid #e2e8f0}}
 th{{color:#64748b}} .chart{{padding:0;overflow:hidden}}
+.chart-summary{{padding:16px 24px;border-bottom:1px solid #e2e8f0}}
+.chart-summary .hint{{margin:4px 0 0}}
+.match-swatch{{display:inline-block;width:1em;height:1em;vertical-align:-0.15em;
+background:{STATIC_MATCH_COLOR};border:1px solid #a16207;border-radius:3px}}
+.scan{{overflow-x:auto;overflow-wrap:anywhere}}
 </style></head><body><main>
 <header><div class="eyebrow">OPENAPI INVENTORY</div><h1>{title}</h1>
 <p>Version: {version} · OpenAPI: {escape(spec["openapi"])}</p>
@@ -372,7 +443,7 @@ th{{color:#64748b}} .chart{{padding:0;overflow:hidden}}
 {sum(row["resource_nodes"] for row in stats)} resource nodes</p>
 <p class="hint">Document-defined API operations, not verified cluster support.
 Click a sector to focus; click the center to return. Wedge area counts operations.</p>
-</header><section class="panel chart">{chart}</section>
+</header><section class="panel chart">{chart_summary}{chart}</section>
 <section class="panel"><h2>Reading the seven layers</h2>
 <p class="hint">API prefix → Group → Version → Namespace context → Resource →
 Resource selector → HTTP method. Colors identify groups; prefix/center are neutral.</p>
@@ -384,6 +455,7 @@ multiply either count. Wedge area still counts operations, not resource nodes.</
 <table><thead><tr><th>Prefix</th><th>Group</th><th>API versions</th>
 <th>Unique resources</th><th>Resource nodes</th>
 </tr></thead><tbody>{rows}</tbody></table></section>
+{scan_sections(coverage)}
 </main></body></html>"""
     output.write_text(html, encoding="utf-8")
 
@@ -418,8 +490,8 @@ def read_openapi(source):
         return json.load(stream)
 
 
-def print_summary(spec, source, output, stats):
-    """Print compact metadata and group/resource statistics, never endpoint lists."""
+def print_summary(spec, source, output, stats, coverage=None):
+    """Print inventory and optional static coverage diagnostics."""
     info = spec.get("info", {})
     print("\nAPI summary")
     print(f"Title: {info.get('title', '(not provided)')}")
@@ -449,6 +521,18 @@ def print_summary(spec, source, output, stats):
         print(
             "  ".join(value.ljust(width) for value, width in zip(row, widths)).rstrip()
         )
+    if coverage is not None:
+        print(f"\n{coverage.summary}")
+        print(f"Test definitions analyzed: {coverage.test_count}")
+        print("Static source matches only; tests were not executed.")
+        print(
+            f"Unresolved evidence: {sum(len(items) for items in coverage.unresolved.values())}"
+        )
+        print(f"Out of scope — not in this OpenAPI document ({len(coverage.outside)}):")
+        for method, path in sorted(coverage.outside):
+            print(f"  {method} {path}")
+        if not coverage.outside:
+            print("  None found.")
 
 
 def main():
@@ -466,13 +550,29 @@ def main():
         default=Path("api_sunburst.html"),
         help="HTML destination (default: ./api_sunburst.html; existing file is overwritten)",
     )
+    parser.add_argument(
+        "--scan-tests", action="store_true", help="Statically analyze e2e test calls"
+    )
+    parser.add_argument(
+        "--scan-report", type=Path, help="Write full static evidence as JSON"
+    )
     args = parser.parse_args()
+    if args.scan_report and not args.scan_tests:
+        parser.error("--scan-report requires --scan-tests")
     try:
         source = describe_source(args.swagger_file)
         remote = urlsplit(args.swagger_file).scheme.lower() in ("http", "https")
         output = args.output.expanduser().resolve()
-        if not remote and output == Path(args.swagger_file).expanduser().resolve():
+        input_path = None if remote else Path(args.swagger_file).expanduser().resolve()
+        report = args.scan_report.expanduser().resolve() if args.scan_report else None
+        if output == input_path:
             parser.error("Output must not overwrite the input document")
+        if report is not None and (
+            report in (output, input_path) or report.suffix != ".json"
+        ):
+            parser.error("Scan report requires a separate .json destination")
+        if args.scan_tests and output.suffix not in (".html", ".htm"):
+            parser.error("Static scan output requires an HTML destination")
         print("Fetching URL" if remote else "Reading file", flush=True)
         spec = read_openapi(args.swagger_file)
     except HTTPError as exc:
@@ -487,17 +587,41 @@ def main():
         validate_operations(spec, operations)
     except DocumentError as exc:
         parser.error(str(exc))
+    coverage = None
+    report_json = None
+    if args.scan_tests:
+        if __package__:
+            from .operation_scan import ScanError, scan_tests
+        else:
+            from operation_scan import ScanError, scan_tests
+
+        print("Scanning e2e test source", flush=True)
+        try:
+            coverage = scan_tests(Path(__file__).resolve().parents[1], operations)
+            if report is not None:
+                digest = hashlib.sha256(
+                    json.dumps(spec, sort_keys=True).encode()
+                ).hexdigest()
+                report_json = json.dumps(coverage.report(digest), indent=2) + "\n"
+        except ScanError as exc:
+            parser.error(str(exc))
     stats = summarize_resources(operations)
     print("Plotting", flush=True)
     try:
-        figure = build_figure(operations)
-        write_chart(figure, spec, source, output, stats)
+        if coverage is None:
+            figure = build_figure(operations)
+            write_chart(figure, spec, source, output, stats)
+        else:
+            figure = build_figure(operations, coverage)
+            write_chart(figure, spec, source, output, stats, coverage)
+            if report is not None and report_json is not None:
+                report.write_text(report_json, encoding="utf-8")
     except ImportError:
         parser.error("Plotly is required; install the api_coverage requirements")
     except OSError as exc:
         parser.error(f"Cannot write chart: {type(exc).__name__}")
     print(f"Plotted: {output}", flush=True)
-    print_summary(spec, source, output, stats)
+    print_summary(spec, source, output, stats, coverage)
 
 
 if __name__ == "__main__":
