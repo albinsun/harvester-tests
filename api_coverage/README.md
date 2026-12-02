@@ -53,12 +53,67 @@ pages; authentication options and API discovery are outside this tool's scope.
 ## Static operation coverage
 
 Run with `--scan-tests` to analyze E2E test source. The summary above the chart
-shows matched operations / all document operations (percentage), counting each
-HTTP method and original path template pair once. Only matched outer-ring HTTP
-method sectors are pale yellow; inner sectors and unmatched methods keep their
-group colors. Hover shows the matching ratio for the selected sector, while the
-summary stays global when focusing on a branch. A static match is not evidence
-that the test ran. Without `--scan-tests`, no coverage summary or colors are shown.
+shows covered operations / all operations parsed from the current document. Each
+HTTP method and original path template pair counts once. The `Steve/K8s/Both`
+percentages use the same denominator and are mutually exclusive. `Both` requires
+evidence from both entry points on the same operation. The three percentages may
+not sum exactly to the total after rounding.
+
+In the same Sunburst, a covered method leaf is labeled `Steve`, `K8s`, or `Both`
+alongside its method. Pale yellow marks method leaves covered through either
+entry point; other sectors retain their original colors. Hover shows the covered
+operation count in each sector. A static match is not evidence that the test ran.
+Without `--scan-tests`, there are no coverage labels, summary, or highlights.
+
+The scanner reads the entire E2E source tree and follows supported test, helper,
+and fixture calls in setup, test bodies, and teardown. It uses the same HTTP method
+and path matching for manager calls and direct calls to the Harvester API client.
+It does not import the scanned modules or connect to a cluster. A resolved route
+not in the document is **Out of scope** for exact matching. Steve requests are
+considered separately: a standard route must correspond uniquely to a Swagger
+operation by group/resource, version, namespace context, collection/item, and
+method. Steve's `/v1` is not a Kubernetes resource version. A versionless Steve
+route is not projected when the document lists multiple versions of that resource.
+A single trailing Steve segment is not projected when Swagger cannot establish
+that it denotes a namespace. A projection does not prove which version Steve
+serves or that the exact Kubernetes URL was exercised.
+
+Custom subpaths, query-bearing requests, and calls with explicit transport
+`params` are not projected as CRUD. An action's server-side effects are not
+coverage. Unplaced Steve candidates are reported separately and do not count.
+A verified Harvester HTTP call with an
+unknown, ambiguous, or unsupported route is an **Unresolved HTTP request**.
+Analysis limitations before that boundary (such as unsupported `*args` or
+unresolved manager version dispatch) are **Scan diagnostics**. A test may have
+both kinds of evidence; a diagnostic alone does not establish a request. Neither
+category increases coverage, and their counts are evidence entries, not distinct
+operations or runtime requests.
+
+`--scan-report PATH` writes full JSON evidence. Schema version 3 adds
+`operation_coverage` (combined count and per-origin breakdown), `steve_projected`
+(both templates and evidence), and `steve_unplaced` (safe route and reason).
+`matched` and `matched_count` still refer to exact K8s matches, not combined
+coverage. `out_of_scope`, `unresolved`, and `scan_diagnostics` retain their v2
+meaning. Reported request evidence omits query values, bodies and concrete
+namespace/item identifiers.
+
+Fixture parameter analysis supports small literal string lists and tuples from
+fixture declarations. The scanner follows route values through resolved fixture
+and helper calls, bounded source containers, known keys and slices, unpacking
+(including starred targets), known `*args`/`**kwargs` expansions, and small `range`
+loops. Both K8s and Steve use these values for all supported methods; the HTTP sink
+and route matching rules still apply. The Steve pass can also check bounded,
+source-defined manager variants and retain only operations they agree on.
+
+For cross-test state, the scanner supports bounded same-class dependency graphs
+that pass values through class-scoped fixtures.
+For supported class-wide indirect parametrization it requires `param=True` and
+does not guess the parameter's value. It checks the possible preceding sibling
+orders rather than assuming source order, and does not credit predecessor HTTP
+calls to the consumer. A shared fixture's teardown can use state written during
+the test bodies that used it. Unsupported dependency layouts, dynamic fixture
+overrides, unknown mutation and unresolved route values remain unproven. Unmarked
+operations may lack static evidence; they are not proof that no test calls them.
 
 ## Seven layers
 
@@ -103,7 +158,8 @@ Output, total Groups/Unique resources/Resource nodes, and a per-group table with
 Prefix, Group, API versions, Unique resources and Resource nodes columns.
 Without `--scan-tests`, it does not list individual paths/methods or report
 Paths/Operations totals. With scanning enabled, it adds static coverage totals
-and a separate list of resolved operations outside the OpenAPI document.
+and separate evidence counts for unresolved HTTP requests and scan diagnostics,
+plus a list of resolved operations outside the OpenAPI document.
 Errors go to stderr with a nonzero exit status; unrecoverable exceptions stop
 execution. No final success summary is printed after a failed stage.
 
@@ -157,9 +213,9 @@ by this post-extraction check.
 From the repository root with the virtual environment active:
 
 ```bash
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest api_coverage/test_run.py
-python -m flake8 --config=tox.ini api_coverage/run.py api_coverage/test_run.py
-python -m ruff format --check api_coverage/run.py api_coverage/test_run.py
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest api_coverage/test_run.py api_coverage/test_operation_scan.py
+python -m flake8 --config=tox.ini api_coverage/run.py api_coverage/operation_scan.py api_coverage/test_run.py api_coverage/test_operation_scan.py
+python -m ruff format --check api_coverage/run.py api_coverage/operation_scan.py api_coverage/test_run.py api_coverage/test_operation_scan.py
 ```
 
 Disabling third-party pytest auto-loading isolates these tests from unrelated

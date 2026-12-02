@@ -306,8 +306,15 @@ def build_figure(operations, coverage=None):
     if coverage is not None:
         hits = Counter()
         for operation in operations:
-            if (operation.method, operation.path) in coverage.matched:
-                nodes[operation.layers]["color"] = STATIC_MATCH_COLOR
+            identity = (operation.method, operation.path)
+            origin = coverage.origin(identity)
+            if origin:
+                leaf = nodes[operation.layers]
+                leaf["label"] += f" · {origin}"
+                leaf["hover"] += f"<br>Entry point: {origin}"
+                for path in sorted(coverage.steve.get(identity, {})):
+                    leaf["hover"] += f"<br>Steve path: {escape(path)}"
+                leaf["color"] = STATIC_MATCH_COLOR
                 for depth in range(len(LAYERS) + 1):
                     hits[operation.layers[:depth]] += 1
         for key, node in nodes.items():
@@ -344,6 +351,10 @@ def build_figure(operations, coverage=None):
     return figure
 
 
+def evidence_count(entries):
+    return sum(len(items) for items in entries.values())
+
+
 def scan_sections(coverage):
     """Render evidence separately from Plotly's document-only hierarchy."""
     if coverage is None:
@@ -377,18 +388,32 @@ def scan_sections(coverage):
             f"<tbody>{''.join(rows)}</tbody></table>"
         )
 
-    unresolved = sum(len(items) for items in coverage.unresolved.values())
-    return f"""<section class="panel scan"><h2>{escape(coverage.summary)}</h2>
+    unresolved = evidence_count(coverage.unresolved)
+    diagnostics = evidence_count(coverage.scan_diagnostics)
+    return f"""<section class="panel scan"><h2>Exact K8s operation matches</h2>
 <p>Operations without a static match may be outside the scanner's supported Python patterns.
 Evidence previews show up to five entries.</p>
 <p>Test definitions analyzed: {coverage.test_count}.</p>
 {table(coverage.matched, ("Method", "OpenAPI path template"))}</section>
 <section class="panel scan">
+<h2>Steve correspondences</h2>
+<p>Projected onto a unique Swagger operation; no Native request is implied.</p>
+{table(coverage.steve_evidence(), ("Method", "OpenAPI path template", "Steve path template"))}
+</section>
+<section class="panel scan">
+<h2>Steve requests without a unique correspondence ({len(coverage.unplaced_steve)})</h2>
+{table(coverage.unplaced_steve, ("Method", "Steve path template", "Reason"))}</section>
+<section class="panel scan">
 <h2>Out of scope — not in this OpenAPI document ({len(coverage.outside)})</h2>
-<p>Excluded from the chart and coverage. This does not imply the server rejects the request.</p>
+<p>Not exact matches. A Steve correspondence above may still cover a Swagger operation.
+This does not imply the server rejects the request.</p>
 {table(coverage.outside, ("Method", "Path template"))}</section>
-<section class="panel scan"><h2>Unresolved ({unresolved} evidence entries)</h2>
-{table(coverage.unresolved, ("Reason",))}</section>"""
+<section class="panel scan"><h2>Unresolved HTTP requests ({unresolved} evidence entries)</h2>
+<p>Reached a Harvester HTTP call in source, but could not classify its route.</p>
+{table(coverage.unresolved, ("Method", "Reason"))}</section>
+<section class="panel scan"><h2>Scan diagnostics ({diagnostics} evidence entries)</h2>
+<p>Analysis limitations; these entries do not establish an HTTP request.</p>
+{table(coverage.scan_diagnostics, ("Reason",))}</section>"""
 
 
 def write_chart(figure, spec, source, output, stats, coverage=None):
@@ -414,7 +439,9 @@ def write_chart(figure, spec, source, output, stats, coverage=None):
         chart_summary = f"""<div class="chart-summary">
 <strong>{escape(coverage.summary)}</strong>
 <p class="hint"><span class="match-swatch" aria-hidden="true"></span>
-Pale yellow marks methods matched by source analysis. Tests were not executed.</p>
+Pale yellow marks operations covered through either entry point.
+Steve / K8s / Both show the source entry points.
+Tests were not executed.</p>
 </div>"""
     html = f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
@@ -526,8 +553,16 @@ def print_summary(spec, source, output, stats, coverage=None):
         print(f"Test definitions analyzed: {coverage.test_count}")
         print("Static source matches only; tests were not executed.")
         print(
-            f"Unresolved evidence: {sum(len(items) for items in coverage.unresolved.values())}"
+            f"Unresolved HTTP requests: {evidence_count(coverage.unresolved)} evidence entries"
         )
+        print(
+            f"Scan diagnostics: {evidence_count(coverage.scan_diagnostics)} evidence entries"
+        )
+        print(
+            f"Steve requests without a unique correspondence ({len(coverage.unplaced_steve)}):"
+        )
+        for method, path, reason in sorted(coverage.unplaced_steve):
+            print(f"  {method} {path}: {reason}")
         print(f"Out of scope — not in this OpenAPI document ({len(coverage.outside)}):")
         for method, path in sorted(coverage.outside):
             print(f"  {method} {path}")

@@ -10,7 +10,7 @@ from urllib.error import HTTPError, URLError
 
 import pytest
 
-from api_coverage import run
+from api_coverage import operation_scan, run
 from api_coverage.operation_scan import Evidence, ScanResult, Site
 
 
@@ -393,6 +393,7 @@ def widget_coverage(openapi_spec):
         matched={("GET", "/api/v1/widgets"): evidence},
         outside={},
         unresolved={},
+        scan_diagnostics={},
         source_digest="",
         test_count=1,
         total=len(run.extract_operations(openapi_spec)),
@@ -413,12 +414,16 @@ def test_build_figure_coverage_color_for_matches(
     operations = run.extract_operations(openapi_spec)
     plain = run.build_figure(operations).data[0]
     scanned = run.build_figure(operations, widget_coverage).data[0]
-    for field in ("ids", "parents", "labels", "values"):
+    for field in ("ids", "parents", "values"):
         assert scanned[field] == plain[field]
     matched = next(
         op.layers
         for op in operations
         if (op.method, op.path) == ("GET", "/api/v1/widgets")
+    )
+    assert scanned.labels == tuple(
+        "GET · K8s" if has_matches and node_id == json.dumps(matched) else label
+        for node_id, label in zip(plain.ids, plain.labels)
     )
     for node_id, value, color, original, hover in zip(
         scanned.ids,
@@ -463,12 +468,169 @@ def test_chart_coverage_summary_above_sunburst(
     if mode == "off":
         assert '<div class="chart-summary">' not in before_plot
         assert "Static operation coverage" not in html
+        assert "Unresolved HTTP requests" not in html
+        assert "Scan diagnostics" not in html
     else:
-        expected = "1/6 (16.7%)" if mode == "matched" else "0/6 (0.0%)"
-        assert f"<strong>Static operation coverage: {expected}</strong>" in before_plot
+        expected = "16.7% (1/6)" if mode == "matched" else "0.0% (0/6)"
+        k8s = "16.7%" if mode == "matched" else "0.0%"
+        summary = (
+            f"Static operation coverage: {expected} (Steve/K8s/Both: 0.0%/{k8s}/0.0%)"
+        )
+        assert f"<strong>{summary}</strong>" in before_plot
         assert 'class="match-swatch"' in before_plot
         assert "background:#FDE68A" in html
+        assert (
+            "Pale yellow marks operations covered through either entry point."
+            in before_plot
+        )
         assert "Tests were not executed." in before_plot
+
+
+def test_scan_reports_keep_http_evidence_and_diagnostics_separate(
+    openapi_spec, widget_coverage, capsys
+):
+    """All output formats distinguish HTTP evidence from analysis diagnostics.
+
+    Steps: Report two HTTP methods with the same reason and a payload diagnostic.
+    Expected Result: Valid schema v3, distinct CLI counts and separate HTML sections.
+    """
+    source = "harvester_e2e_tests/test_widgets.py"
+    http = Evidence(f"{source}::test_http", "call", (Site(source, 7),))
+    helper = Evidence(f"{source}::test_payload", "setup", (Site(source, 4),))
+    reason = "dynamic request path"
+    diagnostic = "dynamic positional arguments"
+    widget_coverage.unresolved.update(
+        {("POST", reason): {http}, ("GET", reason): {http}}
+    )
+    widget_coverage.scan_diagnostics[(diagnostic,)] = {helper}
+
+    report = widget_coverage.report("spec-digest")
+    assert report["schema_version"] == 3
+    assert [(row["method"], row["reason"]) for row in report["unresolved"]] == [
+        ("GET", reason),
+        ("POST", reason),
+    ]
+    assert report["unresolved"][0]["evidence"][0]["test"] == http.test
+    [diagnostic_row] = report["scan_diagnostics"]
+    assert set(diagnostic_row) == {"reason", "evidence"}
+    assert diagnostic_row["reason"] == diagnostic
+    assert diagnostic_row["evidence"][0]["test"] == helper.test
+
+    html = run.scan_sections(widget_coverage)
+    http_section, diagnostic_section = html.split("<h2>Scan diagnostics", 1)
+    assert "Unresolved HTTP requests (2 evidence entries)" in http_section
+    assert f"<td>POST</td><td>{reason}</td>" in http_section
+    assert diagnostic not in http_section
+    assert diagnostic_section.startswith(" (1 evidence entries)")
+    assert f"<td>{diagnostic}</td>" in diagnostic_section
+    assert reason not in diagnostic_section
+
+    stats = run.summarize_resources(run.extract_operations(openapi_spec))
+    run.print_summary(openapi_spec, "source", "output", stats, widget_coverage)
+    scanned = capsys.readouterr().out
+    assert "Unresolved HTTP requests: 2 evidence entries" in scanned
+    assert "Scan diagnostics: 1 evidence entries" in scanned
+    run.print_summary(openapi_spec, "source", "output", stats)
+    unscanned = capsys.readouterr().out
+    assert "Unresolved HTTP requests" not in unscanned
+    assert "Scan diagnostics" not in unscanned
+
+
+@pytest.mark.parametrize(
+    ("extra", "total", "coverage_rate", "category_rate"),
+    [
+        (False, 6, "50.0%", "16.7%"),
+        (True, 8, "37.5%", "12.5%"),
+    ],
+)
+def test_operation_coverage_outputs_follow_swagger_denominator(
+    openapi_spec,
+    widget_coverage,
+    tmp_path,
+    monkeypatch,
+    capsys,
+    extra,
+    total,
+    coverage_rate,
+    category_rate,
+):
+    collection = "/api/v1/widgets"
+    item = "/api/v1/namespaces/{namespace}/widgets/{name}"
+    openapi_spec["paths"][item] = openapi_spec["paths"].pop(collection + "/{name}")
+    if extra:
+        openapi_spec["paths"]["/api/v1/other"] = {"get": {}, "post": {}}
+    operations = run.extract_operations(openapi_spec)
+    evidence = widget_coverage.matched[("GET", collection)]
+    widget_coverage.total = len(operations)
+    widget_coverage.matched[("POST", collection)] = evidence
+    widget_coverage.steve = {
+        ("GET", collection): {"/v1/widgets": evidence},
+        ("GET", item): {"/v1/widgets/{namespace}/{name}": evidence},
+    }
+    chart = run.build_figure(operations, widget_coverage)
+    assert len(chart.data) == 1
+    trace = chart.data[0]
+    labels = dict(zip(trace.ids, trace.labels))
+    colors = dict(zip(trace.ids, trace.marker.colors))
+    plain = run.build_figure(operations).data[0]
+    original_colors = dict(zip(plain.ids, plain.marker.colors))
+    expected_origins = {
+        ("GET", collection): "Both",
+        ("POST", collection): "K8s",
+        ("GET", item): "Steve",
+    }
+    for op in operations:
+        key = op.method, op.path
+        node = json.dumps(op.layers)
+        origin = expected_origins.get(key)
+        assert labels[node] == (f"{op.method} · {origin}" if origin else op.method)
+    covered_ids = {
+        json.dumps(op.layers)
+        for op in operations
+        if (op.method, op.path) in expected_origins
+    }
+    assert colors == {
+        node: run.STATIC_MATCH_COLOR if node in covered_ids else original
+        for node, original in original_colors.items()
+    }
+
+    monkeypatch.setattr(operation_scan, "scan_tests", lambda *args: widget_coverage)
+    source, html, report = (
+        tmp_path / name for name in ("spec.json", "chart.html", "scan.json")
+    )
+    source.write_text(json.dumps(openapi_spec), encoding="utf-8")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run",
+            str(source),
+            "--scan-tests",
+            "--output",
+            str(html),
+            "--scan-report",
+            str(report),
+        ],
+    )
+    run.main()
+    summary = (
+        f"Static operation coverage: {coverage_rate} (3/{total}) "
+        f"(Steve/K8s/Both: {'/'.join([category_rate] * 3)})"
+    )
+    assert summary in capsys.readouterr().out
+    assert summary in html.read_text(encoding="utf-8")
+    data = json.loads(report.read_text(encoding="utf-8"))
+    assert data["operation_coverage"] == {
+        "covered_count": 3,
+        "operation_count": total,
+        "percent": 300 / total,
+        "origins": {
+            origin: {"count": 1, "percent": 100 / total}
+            for origin in expected_origins.values()
+        },
+    }
+    assert data["matched_count"] == 2
+    assert len(data["steve_projected"]) == 2
 
 
 def test_extract_operations_current_document():
