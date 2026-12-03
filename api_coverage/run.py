@@ -47,6 +47,7 @@ class Operation:
     parts: tuple
     summary: str = ""
     operation_id: str = ""
+    named_json_status: int = 0
 
     @property
     def layers(self):
@@ -80,6 +81,72 @@ def parse_path(path):
     if len(tail) == 2 and not re.fullmatch(r"\{[A-Za-z_][A-Za-z0-9_]*\}", selector):
         raise DocumentError(f"Unsupported item selector or subresource: {path}")
     return prefix, group, version, namespace, tail[0], selector
+
+
+def _object(value):
+    return value if isinstance(value, dict) else {}
+
+
+def _resolve_schema(spec, schema):
+    """Follow only bounded, unambiguous in-document references and wrappers."""
+    for _ in range(8):
+        schema = _object(schema)
+        if "$ref" in schema:
+            ref = schema["$ref"]
+            if len(schema) != 1 or not isinstance(ref, str) or not ref.startswith("#/"):
+                return {}
+            keys = ref[2:].split("/", 16)
+            if len(keys) > 16:
+                return {}
+            schema = spec
+            for key in keys:
+                if re.search(r"~(?![01])", key):
+                    return {}
+                schema = _object(schema).get(key.replace("~1", "/").replace("~0", "~"))
+        elif "allOf" in schema:
+            wrapped = schema["allOf"]
+            if (
+                not isinstance(wrapped, list)
+                or len(wrapped) != 1
+                or set(schema) - {"allOf", "default", "description", "title"}
+            ):
+                return {}
+            schema = wrapped[0]
+        else:
+            return schema
+    return {}
+
+
+def _named_json_status(spec, method, parts, operation):
+    # This is the standard Kubernetes read/create contract, not generic JSON inference.
+    status = {("post", True): 201, ("get", False): 200}.get((method, parts[-1] == "_"))
+    if not status:
+        return 0
+    response = _resolve_schema(
+        spec, _object(operation.get("responses")).get(str(status))
+    )
+    media = _object(_object(response.get("content")).get("application/json"))
+    schema = _resolve_schema(spec, media.get("schema"))
+    props = _object(schema.get("properties"))
+    meta = _resolve_schema(spec, props.get("metadata"))
+    canonical = _resolve_schema(
+        spec, {"$ref": "#/components/schemas/k8s.io.v1.ObjectMeta"}
+    )
+    name = _resolve_schema(spec, _object(meta.get("properties")).get("name"))
+    if (
+        schema.get("type") == "object"
+        and not {"oneOf", "anyOf", "not", "items"}.intersection(schema)
+        and "items" not in props
+        and all(
+            _object(props.get(key)).get("type") == "string"
+            for key in ("apiVersion", "kind")
+        )
+        and meta is canonical
+        and name.get("type") == "string"
+        and not any(node.get("nullable") is True for node in (schema, meta, name))
+    ):
+        return status
+    return 0
 
 
 def extract_operations(spec):
@@ -129,6 +196,7 @@ def extract_operations(spec):
                     parts,
                     operation.get("summary", ""),
                     operation.get("operationId", ""),
+                    _named_json_status(spec, method, parts, operation),
                 )
             )
     if not operations:

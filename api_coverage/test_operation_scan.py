@@ -2,12 +2,17 @@
 
 from pathlib import Path
 from shutil import copytree
-from textwrap import dedent
+from textwrap import dedent, indent
 
 import pytest
 
 from api_coverage import run
-from api_coverage.operation_scan import SYMBOLIC_SEGMENT, _match, scan_tests
+from api_coverage.operation_scan import (
+    RESPONSE_NAME,
+    SYMBOLIC_SEGMENT,
+    _match,
+    scan_tests,
+)
 
 
 WIDGETS = "/apis/example.io/v1/widgets"
@@ -84,6 +89,343 @@ def source_tree(tmp_path):
 
 def operations(paths):
     return run.extract_operations({"openapi": "3.0.0", "paths": paths})
+
+
+def test_cluster_network_item_routes_from_runtime_names():
+    root = Path(__file__).resolve().parents[1]
+    collection = "/apis/network.harvesterhci.io/v1beta1/clusternetworks"
+    item = collection + "/{name}"
+    result = scan_tests(
+        root,
+        operations(
+            {
+                collection: {"get": {}, "post": {}},
+                item: {"get": {}, "delete": {}, "put": {}, "patch": {}},
+            }
+        ),
+    )
+    for method, file, phase, line in (
+        ("GET", "test_1_images.py", "setup", 120),
+        ("DELETE", "test_1_images.py", "teardown", 135),
+        ("DELETE", "test_0_storage_network.py", "teardown", 73),
+        ("GET", "test_z_terraform.py", "call", 205),
+    ):
+        assert result.origin((method, item)) == "K8s"
+        assert any(
+            evidence.phase == phase
+            and any(
+                site.file.endswith(file) and site.line == line
+                for site in evidence.chain
+            )
+            for evidence in result.matched[(method, item)]
+        ), (method, file, phase)
+    assert (
+        result.origin(("GET", collection))
+        == result.origin(("POST", collection))
+        == "K8s"
+    )
+    assert not result.origin(("PUT", item))
+    assert not result.origin(("PATCH", item))
+
+
+@pytest.mark.parametrize(
+    "registration, expected",
+    [
+        ("action='store', type=str", True),
+        ("action='store'", True),
+        ("action='append'", False),
+        ("action='store', type=int", False),
+        ("action='store', nargs=2", False),
+        ("**options", False),
+    ],
+)
+def test_option_item_inference_routes(source_tree, registration, expected):
+    collection = "/apis/example.io/v1/namespaces/{namespace}/widgets"
+    item = collection + "/{name}"
+    write_source(
+        source_tree,
+        "harvester_e2e_tests/conftest.py",
+        f"""
+        import pytest
+        from harvester_api.api import HarvesterAPI
+
+        @pytest.fixture
+        def client():
+            return HarvesterAPI('https://unused.invalid')
+
+        def pytest_addoption(parser):
+            parser.addoption('--widget', {registration})
+    """,
+    )
+    write_source(
+        source_tree,
+        "harvester_e2e_tests/test_options.py",
+        """
+        import pytest
+
+        @pytest.fixture
+        def option(request):
+            return request.config.getoption('--widget')
+
+        @pytest.fixture
+        def checked(request):
+            value = request.config.getoption('--widget')
+            assert value
+            return value
+
+        def test_prefixed(client, option):
+            name = ('widget-' + option.lower())[:12]
+            client._get(f'/apis/example.io/v1/namespaces/default/widgets/{name}')
+            client._get(f'/v1/example.io.widgets/default/{name}')
+
+        def test_checked(client, checked):
+            native = f'/apis/example.io/v1/namespaces/default/widgets/{checked}'
+            steve = f'/v1/example.io.widgets/default/{checked}'
+            client.session.get(native)
+            client.session.post(native)
+            client.session.put(native)
+            client.session.patch(native)
+            client.session.delete(native)
+            client.session.head(native)
+            client.session.options(native)
+            client.session.trace(native)
+            client.session.get(steve)
+            client.session.post(steve)
+            client.session.put(steve)
+            client.session.patch(steve)
+            client.session.delete(steve)
+            client.session.head(steve)
+            client.session.options(steve)
+            client.session.trace(steve)
+
+        def test_unsupported(client, option, unknown):
+            name = f'w-{option}'
+            client._get(f'/apis/example.io/v1/namespaces/default/widgets/{option}')
+            client._get(f'/apis/example.io/v1/namespaces/default/widgets/{option[:0]}')
+            client._get(f'/apis/example.io/v1/namespaces/{name}/widgets/item')
+            client._get(f'/apis/example.io/v1/namespaces/default/{name}/item')
+            client._get(f'/apis/example.io/v1/namespaces/default/widgets/{name}/status')
+            client._get(f'/apis/example.io/v1/namespaces/default/widgets/{name}?action=test')
+            client._get(f'/apis/example.io/v1/namespaces/default/widgets/../{name}')
+            client._get(f'/apis/example.io/v1/namespaces/default/widgets/w-{unknown}')
+            client._get(f'/v1/example.io.widgets/{name}')
+            client._get(f'/v1/example.io.widgets/{name}/item')
+            client._get(f'/v1/example.io.widgets/default/{name}?action=test')
+            bad_name = f'default/widgets/{name}'
+            client._get(f'/apis/example.io/v1/namespaces/{bad_name}')
+            client._get(option)
+    """,
+    )
+    paths = {item: {verb: {} for verb in run.OPENAPI_HTTP_METHODS}}
+    result = scan_tests(source_tree, operations(paths))
+    for verb in run.OPENAPI_HTTP_METHODS:
+        identity = (verb.upper(), item)
+        assert result.origin(identity) == ("Both" if expected else None)
+        tests = {"test_checked"} if expected else set()
+        if expected and verb == "get":
+            tests.add("test_prefixed")
+        assert {
+            e.test.rsplit("::", 1)[-1] for e in result.matched.get(identity, ())
+        } == tests
+        projected = result.steve_evidence().get(
+            (*identity, "/v1/example.io.widgets/{namespace}/{name}"), ()
+        )
+        assert {e.test.rsplit("::", 1)[-1] for e in projected} == tests
+
+
+@pytest.mark.parametrize(
+    "value, fmt, expected",
+    [
+        ("datetime.now().strftime('%H-%M-%S')", "%H-%M-%S", True),
+        ("'23-59-58'", "%H-%M-%S", True),
+        ("datetime.now().strftime('%H.%M.%S')", "%H-%M-%S", False),
+        ("'99-59-58'", "%H-%M-%S", False),
+        ("unknown", "%H-%M-%S", False),
+        ("datetime.now().strftime('%H-%M-%S')", "%c", False),
+    ],
+)
+def test_datetime_item_inference_parse_compatibility(source_tree, value, fmt, expected):
+    item = WIDGETS + "/{name}"
+    write_source(
+        source_tree,
+        "harvester_e2e_tests/test_date.py",
+        f"""
+        from datetime import datetime
+
+        def test_lookup(client, unknown):
+            parsed = datetime.strptime({value}, {fmt!r})
+            client._get(f'{WIDGETS}/id-{{parsed.strftime("%H%M%S")}}')
+
+        def test_shadowed(client, datetime):
+            client._get(f'{WIDGETS}/id-{{datetime.strptime("12", "%H").strftime("%H")}}')
+    """,
+    )
+    result = scan_tests(source_tree, operations({item: {"get": {}}}))
+    identities = result.matched.get(("GET", item), ())
+    assert {e.test.rsplit("::", 1)[-1] for e in identities} == (
+        {"test_lookup"} if expected else set()
+    )
+
+
+def response_operations(collection, *methods, reply=None):
+    media = (
+        reply
+        if reply is not None
+        else {"schema": {"$ref": "#/components/schemas/Widget"}}
+    )
+    return run.extract_operations(
+        {
+            "openapi": "3.0.0",
+            "paths": {
+                collection: {
+                    "post": {
+                        "responses": {
+                            "201": {"content": {"application/json": media}},
+                        }
+                    }
+                },
+                collection + "/{name}": {method: {} for method in methods},
+            },
+            "components": {
+                "schemas": {
+                    "k8s.io.v1.ObjectMeta": {
+                        "properties": {"name": {"type": "string"}}
+                    },
+                    "Widget": {
+                        "type": "object",
+                        "properties": {
+                            "apiVersion": {"type": "string"},
+                            "kind": {"type": "string"},
+                            "metadata": {
+                                "$ref": "#/components/schemas/k8s.io.v1.ObjectMeta"
+                            },
+                        },
+                    },
+                }
+            },
+        }
+    )
+
+
+@pytest.mark.parametrize("method", run.OPENAPI_HTTP_METHODS)
+def test_response_name_matches_both_entrances_after_guard(source_tree, method):
+    collection = WIDGETS.replace("/widgets", "/namespaces/{namespace}/widgets")
+    write_source(
+        source_tree,
+        "harvester_e2e_tests/test_response.py",
+        f"""
+        def name_from(body):
+            return body['metadata']['name']
+
+        def test_use_name(client):
+            resp = client.session.post('{collection.replace("{namespace}", "test")}')
+            status, body = resp.status_code, resp.json()
+            if 201 != status:
+                return
+            name = name_from(body)
+            client.session.{method}(f'/apis/example.io/v1/namespaces/test/widgets/{{name}}')
+            client.session.{method}(f'/v1/example.io.widgets/test/{{name}}')
+    """,
+    )
+    result = scan_tests(source_tree, response_operations(collection, method))
+    assert result.origin((method.upper(), collection + "/{name}")) == "Both"
+    assert RESPONSE_NAME not in repr(result.report("spec"))
+
+
+@pytest.mark.parametrize(
+    "steps",
+    [
+        "pass",
+        "assert code == 202",
+        f"other = client.session.post('{WIDGETS}')\nassert other.status_code == 201",
+        "assert code == 201; body = client.session.post('/apis/example.io/v1/widgets').json()",
+        "assert code == 201; body = resp.text",
+        "assert code == 201; alias = body['metadata']; alias['name'] = runtime()",
+        "assert code == 201; mutate(body)",
+        "if code == 201: pass",
+        "with maybe_suppress(): assert code == 201",
+        "try: assert code == 201\nexcept AssertionError: pass",
+        "assert code == 201\nif code != 201:\n    {use}",
+    ],
+)
+def test_response_name_fails_closed_without_reaching_proof(source_tree, steps):
+    use = f'client.session.delete(f\'{WIDGETS}/{{body["metadata"]["name"]}}\')'
+    steps = steps.replace("{use}", use) if "{use}" in steps else steps + "\n" + use
+    prefix = dedent(f"""
+        def test_use_name(client):
+            resp = client.session.post('{WIDGETS}')
+            code, body = resp.status_code, resp.json()
+    """)
+    source = prefix + indent(steps, "    ")
+    write_source(source_tree, "harvester_e2e_tests/test_response.py", source)
+    result = scan_tests(source_tree, response_operations(WIDGETS, "delete"))
+    assert not result.origin(("DELETE", WIDGETS + "/{name}"))
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"$ref": "https://example.invalid/Widget"},
+        {"$ref": "#/components/schemas/Missing"},
+        {
+            "$ref": "#/paths/~1apis~1example.io~1v1~1widgets/post/responses/201/content/"
+            "application~1json/schema"
+        },
+        {"type": "array", "items": {"$ref": "#/components/schemas/Widget"}},
+        {"allOf": [{"$ref": "#/components/schemas/Widget"}], "nullable": True},
+    ],
+)
+def test_response_contract_skips_unproven_json_schema(schema):
+    collection, _ = response_operations(WIDGETS, "delete", reply={"schema": schema})
+    assert not collection.named_json_status
+
+
+def test_upgrade_response_name_matches_only_proven_calls_in_real_source():
+    root = Path(__file__).resolve().parents[1]
+    collection = "/apis/harvesterhci.io/v1beta1/namespaces/{namespace}/upgrades"
+    item = collection + "/{name}"
+    result = scan_tests(root, response_operations(collection, "get", "delete"))
+    assert result.origin(("POST", collection)) == "Steve"
+    assert result.origin(("GET", item)) == "K8s"
+    assert result.origin(("DELETE", item)) == "Steve"
+    assert any(
+        e.test.endswith("::test_version_compatibility")
+        for e in result.matched[("GET", item)]
+    )
+    deletes = set().union(*result.steve[("DELETE", item)].values())
+    assert {e.test.rsplit("::", 1)[-1] for e in deletes} >= {
+        "test_iso_url",
+        "test_checksum",
+    }
+    assert not any(e.test.endswith("::test_version_compatibility") for e in deletes)
+
+
+@pytest.mark.parametrize(
+    ("resource", "suffix", "expected"),
+    [
+        ("widgets", "", "K8s"),
+        ("virtualmachineimages", "", None),
+        ("widgets", "?action=alternate", None),
+    ],
+)
+def test_steve_response_name_requires_stock_create(
+    source_tree, resource, suffix, expected
+):
+    collection = f"/apis/harvesterhci.io/v1/namespaces/{{namespace}}/{resource}"
+    item = f"/apis/harvesterhci.io/v1/namespaces/test/{resource}"
+    write_source(
+        source_tree,
+        "harvester_e2e_tests/test_response.py",
+        f"""
+        def test_use_name(client):
+            resp = client.session.post('/v1/harvester/harvesterhci.io.{resource}/test{suffix}')
+            assert resp.status_code == 201
+            name = resp.json()['metadata']['name']
+            client.session.get(f'{item}/{{name}}')
+    """,
+    )
+    result = scan_tests(source_tree, response_operations(collection, "get"))
+    assert result.origin(("GET", collection + "/{name}")) == expected
 
 
 @pytest.mark.parametrize("verb", run.OPENAPI_HTTP_METHODS)
@@ -765,6 +1107,10 @@ def test_storage_network_setup_distinguishes_helper_and_http_evidence():
         for e in result.outside[("GET", vlanconfigs)]
     )
     assert not any(
-        method == "POST" and path.startswith(vlanconfigs)
-        for method, path in result.outside
+        method == "POST"
+        and path.startswith(vlanconfigs)
+        and any(
+            setup_contains(e, "self._create(path, json=data, raw=raw)") for e in rows
+        )
+        for (method, path), rows in result.outside.items()
     )

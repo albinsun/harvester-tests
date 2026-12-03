@@ -105,6 +105,31 @@ loops. Both K8s and Steve use these values for all supported methods; the HTTP s
 and route matching rules still apply. The Steve pass can also check bounded,
 source-defined manager variants and retain only operations they agree on.
 
+The scanner can also follow a name from a verified HTTP response into an item
+URL. It needs a status check tied to that same response and an exact nested
+`metadata['name']` lookup. The contract is limited to Native collection `POST`
+with a `201` or item `GET` with a `200` and a documented JSON Kubernetes object
+with `ObjectMeta`. For Steve, it additionally recognizes ordinary namespaced
+Harvester CR collection creates through the stock create handler, not resources
+with custom schema handling, actions, or query parameters. This relies on the
+standard [Harvester route registration](https://github.com/harvester/harvester/blob/v1.6.1/pkg/server/router.go)
+and [Steve create store](https://github.com/rancher/steve/blob/v0.5.6/pkg/stores/proxy/proxy_store.go),
+not on assuming that every projected Steve route returns the native response.
+Only the item segment is inferred; no actual resource name or response body is
+read. Unknown writes and escapes invalidate the proof. A polling loop's first
+entry can use a guarded incoming response; reassigning the response does not
+carry its status check into later iterations or past the loop.
+
+For a verified item request, the scanner assumes normal valid E2E input for the
+final selector only. It can follow string `store` options declared in the E2E
+root `pytest_addoption` through fixture requests, `.lower()`, simple string
+assembly, and bounded head slices. A direct truthiness assertion or a retained
+literal prefix can establish that the selector is not empty. No option value or
+configuration file is read. An unknown URL, a potentially empty selector, or
+an option substituted into the namespace or resource does not count. The
+scanner also follows compatible numeric `strftime` → `strptime` → `strftime`
+chains without executing test code.
+
 For cross-test state, the scanner supports bounded same-class dependency graphs
 that pass values through class-scoped fixtures.
 For supported class-wide indirect parametrization it requires `param=True` and

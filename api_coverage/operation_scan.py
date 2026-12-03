@@ -9,6 +9,7 @@ from collections import Counter, defaultdict
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from dataclasses import field as dataclass_field
+from datetime import datetime
 from pathlib import Path
 
 
@@ -16,6 +17,13 @@ UNKNOWN = object()
 BASE_URL = object()
 SESSION = object()
 SYMBOLIC_SEGMENT = "\x00segment\x00"
+RESPONSE_NAME = "\x00response-name\x00"
+OPTION_TEXT = "\x00option-text\x00"
+OPTION_NONEMPTY = "\x00option-nonempty\x00"
+ITEM_MARKERS = (RESPONSE_NAME, OPTION_TEXT, OPTION_NONEMPTY)
+NUMERIC_DATE_FORMAT = re.compile(r"(?:[A-Za-z0-9_.~-]|%[YymdHMSf])+")
+RESPONSE_GUARDS = object()
+PARTIAL_RETURN = object()
 PLACEHOLDER = re.compile(r"\{[A-Za-z_][A-Za-z0-9_]*\}")
 SEGMENT = re.compile(r"[A-Za-z0-9_.~-]+")
 VERBS = frozenset("get post put patch delete head options trace".split())
@@ -25,6 +33,38 @@ DEPENDENCY_LIMIT = 8
 ORIGINS = ("Steve", "K8s", "Both")
 API = "harvester_api.api.HarvesterAPI"
 MANAGER = "harvester_api.managers.base.BaseManager"
+
+# Match the real adapter's behavior, not a third-party method named _delegate.
+# Normalizing the AST ignores whitespace and quote styles, not behavior changes.
+DELEGATE = ast.dump(
+    ast.parse("""
+def _delegate(self, meth, path, *, raw=False, **kwargs):
+    func = getattr(self.api, meth)
+    resp = func(path, **kwargs)
+    if raw:
+        return resp
+    try:
+        if "json" in resp.headers.get('Content-Type', ""):
+            rval = resp.json()
+        else:
+            rval = resp.text
+        return resp.status_code, rval
+    except json.decoder.JSONDecodeError as e:
+        return resp.status_code, dict(error=e, response=resp)
+""").body[0]
+)
+
+# Harvester's schema registrations that customize these CR resource handlers.
+# Only ordinary harvesterhci.io collection creates use the stock Steve contract.
+STEVE_CUSTOM_RESOURCES = frozenset(
+    {
+        "keypairs",
+        "upgradelogs",
+        "virtualmachineimages",
+        "virtualmachinetemplates",
+        "virtualmachinetemplateversions",
+    }
+)
 
 
 class ScanError(ValueError):
@@ -168,6 +208,7 @@ class Text:
     api_version: bool = False
     route_safe: bool = True
     assembled: bool = False
+    date_format: str = ""
 
 
 @dataclass(frozen=True)
@@ -204,6 +245,31 @@ class Choices:
 class Container:
     values: object
     valid: bool = True
+
+
+@dataclass(eq=False)
+class Response:
+    status: int
+    site: Site
+    valid: bool = True
+
+
+@dataclass(frozen=True)
+class ResponseField:
+    response: Response
+    field: str
+
+
+@dataclass(frozen=True)
+class StatusCheck:
+    response: Response
+    equal: bool
+
+
+def response_value(value):
+    return isinstance(value, (Response, ResponseField, StatusCheck)) or (
+        isinstance(value, Text) and RESPONSE_NAME in value.value
+    )
 
 
 @dataclass(frozen=True)
@@ -247,7 +313,7 @@ def container_keys(values):
     """Use only immutable, known keys in source container operations."""
     return [
         value.value
-        if isinstance(value, Text) and not _symbolic_part(value.value)
+        if isinstance(value, Text) and "\0" not in value.value
         else value
         if type(value) is int
         else UNKNOWN
@@ -265,6 +331,8 @@ def sequence(value):
 
 def known_truth(value):
     if isinstance(value, Text):
+        if value.value == OPTION_TEXT:
+            return UNKNOWN
         return bool(value.value)
     if isinstance(value, Container) and value.valid:
         return bool(value.values)
@@ -274,9 +342,24 @@ def known_truth(value):
 
 
 def _symbolic_part(part):
-    return SYMBOLIC_SEGMENT in part and SEGMENT.fullmatch(
-        part.replace(SYMBOLIC_SEGMENT, "x")
-    )
+    markers = (SYMBOLIC_SEGMENT, *ITEM_MARKERS)
+    if not any(marker in part for marker in markers):
+        return False
+    for marker in markers:
+        part = part.replace(marker, "x")
+    return bool(SEGMENT.fullmatch(part))
+
+
+def _option_text(value):
+    return OPTION_TEXT in value or OPTION_NONEMPTY in value
+
+
+def _item_text(value):
+    return any(marker in value for marker in ITEM_MARKERS)
+
+
+def _nonempty_item(value):
+    return value.replace(OPTION_TEXT, "") not in {"", ".", ".."}
 
 
 def _parts(path):
@@ -347,6 +430,15 @@ def _steve_match(method, text, index, has_params):
         return None, safe, "unproven Steve path substitutions"
     if len(tail) == 2 and tail[-1] == "" and text.masked.endswith("/"):
         tail.pop()
+    if _item_text(path) and (
+        len(tail) != 2
+        or _item_text(token)
+        or _item_text(tail[0])
+        or not _item_text(tail[-1])
+        or not _nonempty_item(tail[-1])
+        or (_option_text(path) and not SEGMENT.fullmatch(tail[0]))
+    ):
+        return None, safe, "dynamic name without a definite item selector"
     if len(tail) > 2 or not all(
         part not in (".", "..") and (SEGMENT.fullmatch(part) or _symbolic_part(part))
         for part in tail
@@ -409,6 +501,8 @@ def _format(text, args, kwargs, projection=False):
             route_safe=text.route_safe,
             assembled=text.assembled,
         )
+    if _option_text(text.value):
+        return UNKNOWN
     output = []
     masked = []
     auto = 0
@@ -431,7 +525,14 @@ def _format(text, args, kwargs, projection=False):
             suffix = i > 0 and i == len(parts) - 1 and not literal
             if isinstance(value, Text):
                 replacement = value.value
-                if "?" in replacement or "#" in replacement:
+                if (
+                    "?" in replacement
+                    or "#" in replacement
+                    or (
+                        _option_text(replacement)
+                        and not _route_insertion(value, suffix)
+                    )
+                ):
                     return UNKNOWN
                 origins.update(value.templates)
                 if projection:
@@ -475,6 +576,14 @@ class Scanner:
         self.projection = projection
         self.steve_index = _steve_index(operations) if projection else {}
         self.identities = {(op.method, op.path) for op in operations}
+        self.response_statuses = {
+            (op.method, op.path): op.named_json_status
+            for op in operations
+            if op.named_json_status
+        }
+        self.response_steve_index = (
+            self.steve_index if projection else _steve_index(operations)
+        )
         if not self.identities:
             raise ScanError("Static scan requires at least one OpenAPI operation")
         self.modules = {}
@@ -579,7 +688,9 @@ class Scanner:
 
     @staticmethod
     def constant(node):
-        return Text(node.value) if isinstance(node.value, str) else node.value
+        if isinstance(node.value, str):
+            return UNKNOWN if "\0" in node.value else Text(node.value)
+        return node.value
 
     def global_name(self, module, name):
         value = self.names[module].get(name, UNKNOWN)
@@ -742,6 +853,7 @@ class Scanner:
         if API not in self.classes or MANAGER not in self.classes:
             raise ScanError("Cannot find HarvesterAPI or BaseManager sources")
         self.managers = self.manager_bindings()
+        self.string_options = self.pytest_string_options()
         self.variants = {
             item.name: tuple(
                 name for name in sorted(self.classes) if self.subclass(name, item.name)
@@ -750,15 +862,21 @@ class Scanner:
             if item.versioned
         }
         self.version_members = {}
-        self.method_owners = (
-            {
-                stmt: name
-                for name, (_, cls) in self.classes.items()
-                for stmt in cls.body
-                if isinstance(stmt, ast.FunctionDef)
-            }
-            if self.projection
-            else {}
+        self.method_owners = {
+            stmt: name
+            for name, (_, cls) in self.classes.items()
+            for stmt in cls.body
+            if isinstance(stmt, ast.FunctionDef)
+        }
+        self.delegate = next(
+            (
+                node
+                for node, owner in self.method_owners.items()
+                if owner == MANAGER
+                and node.name == "_delegate"
+                and ast.dump(node) == DELEGATE
+            ),
+            None,
         )
         for module, tree in sorted(self.modules.items()):
             root = Path(self.files[module])
@@ -781,6 +899,75 @@ class Scanner:
         self.result.source_digest = self.digest.hexdigest()
         self.validate()
         return self.result
+
+    def pytest_string_options(self):
+        """Use root conftest declarations only; never read active option values."""
+        hook = self.names.get("harvester_e2e_tests.conftest", {}).get(
+            "pytest_addoption"
+        )
+        if not isinstance(hook, Function) or not hook.node.args.args:
+            return set()
+        parser = hook.node.args.args[0].arg
+        declarations = defaultdict(list)
+        nodes = list(ast.walk(hook.node))
+        if any(
+            isinstance(n, ast.Name)
+            and n.id == parser
+            and not isinstance(n.ctx, ast.Load)
+            for n in nodes
+        ):
+            return set()
+        for node in nodes:
+            if not (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "addoption"
+            ):
+                continue
+            direct = (
+                isinstance(node.func.value, ast.Name) and node.func.value.id == parser
+            )
+            if direct and not all(
+                isinstance(arg, ast.Constant) and isinstance(arg.value, str)
+                for arg in node.args
+            ):
+                return set()
+            unconditional = any(
+                isinstance(stmt, ast.Expr) and stmt.value is node
+                for stmt in hook.node.body
+            )
+            keywords = {kw.arg: kw.value for kw in node.keywords}
+            action = keywords.get("action", ast.Constant(value="store"))
+            kind = keywords.get("type")
+            supported = (
+                direct
+                and unconditional
+                and None not in keywords
+                and isinstance(action, ast.Constant)
+                and action.value == "store"
+                and (
+                    kind is None
+                    or (
+                        isinstance(kind, ast.Name)
+                        and kind.id == "str"
+                        and "str" not in self.names[hook.module]
+                        and not any(
+                            (
+                                isinstance(n, ast.Name)
+                                and n.id == "str"
+                                and isinstance(n.ctx, ast.Store)
+                            )
+                            or (isinstance(n, ast.arg) and n.arg == "str")
+                            for n in nodes
+                        )
+                    )
+                )
+                and not {"nargs", "const"}.intersection(keywords)
+            )
+            for arg in node.args:
+                if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                    declarations[arg.value].append(supported)
+        return {key for key, values in declarations.items() if values == [True]}
 
     def test(self, module, node, cls=None):
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or not (
@@ -1085,6 +1272,7 @@ class Scanner:
         self.replay_aborted = False
         self.active = set()
         self.uncertain = 0
+        self.response_entry = False
         self.fixtures = self.fixture_registry(module, cls)
         self.fixture_values = dict(shared.values) if shared is not None else {}
         self.used_fixtures = set()
@@ -1179,7 +1367,7 @@ class Scanner:
 
     def fixture(self, name):
         if name == "request":
-            return Symbol("pytest.request")
+            return Builtin("fixture request", UNKNOWN)
         self.used_fixtures.add(name)
         if name in self.fixture_values:
             return self.fixture_values[name]
@@ -1247,7 +1435,7 @@ class Scanner:
         if not self.replaying:
             self.result.scan_diagnostics[(reason,)].add(self.evidence(module, node))
 
-    def invoke(self, function, args, kwargs, fixture=False):
+    def invoke(self, function, args, kwargs, fixture=False, *, guards=frozenset()):
         node = function.node
         if isinstance(node, ast.AsyncFunctionDef):
             self.invalidate_arguments(args, kwargs)
@@ -1269,6 +1457,8 @@ class Scanner:
         sig = node.args
         parameters = sig.posonlyargs + sig.args
         env = dict(function.closure or {})
+        env[RESPONSE_GUARDS] = guards
+        env.pop(PARTIAL_RETURN, None)
         actual = ([function.receiver] if function.receiver is not None else []) + args
         if len(actual) > len(parameters) and sig.vararg is None:
             self.invalidate_arguments(args, kwargs)
@@ -1294,18 +1484,25 @@ class Scanner:
                 if None not in kwargs
                 else UNKNOWN,
             )
-        if self.projection and sig.kwarg:
+        owner = self.method_owners.get(node)
+        if sig.kwarg and (self.projection or owner in (API, MANAGER)):
             bound = {parameter.arg for parameter in sig.args + sig.kwonlyargs}
-            env[sig.kwarg.arg] = {
-                key: value for key, value in kwargs.items() if key not in bound
-            }
+            extras = {key: value for key, value in kwargs.items() if key not in bound}
+            env[sig.kwarg.arg] = extras if self.projection else Container(extras)
         if self.projection and isinstance(function.receiver, Instance):
-            owner = self.method_owners.get(node)
             bases = list(self.bases(owner)) if owner else []
             if len(bases) == 1:
                 env.setdefault("super", Builtin("super", (bases[0], function.receiver)))
         self.active.add(token)
         try:
+            if node is self.delegate:
+                self.block(node.body[:2], function.module, env)
+                raw, response = env["raw"], env.get("resp", UNKNOWN)
+                if isinstance(response, Response) and raw is False:
+                    return ResponseField(response, "status"), ResponseField(
+                        response, "body"
+                    )
+                return response if raw is True else UNKNOWN
             for i, stmt in enumerate(node.body):
                 if (
                     fixture
@@ -1360,6 +1557,8 @@ class Scanner:
                         return value
                 stopped, value = self.statement(stmt, function.module, env)
                 if stopped:
+                    if env.get(PARTIAL_RETURN) and self.contains_response(value):
+                        return UNKNOWN
                     return value
             return UNKNOWN
         finally:
@@ -1379,6 +1578,8 @@ class Scanner:
             key = self.subscript_key(target.slice, module, env)
             if isinstance(owner, Container):
                 self.store(owner, key, value)
+            elif isinstance(owner, ResponseField):
+                self.invalidate(owner)
             elif self.projection and isinstance(owner, dict):
                 owner[None] = UNKNOWN
             else:
@@ -1391,6 +1592,10 @@ class Scanner:
                 elif isinstance(owner, Builtin) and owner.name == "model instance":
                     owner.receiver[1].clear()
         if isinstance(target, ast.Attribute):
+            if isinstance(target.value, ast.Name) and response_value(
+                env.get(target.value.id)
+            ):
+                self.invalidate(env[target.value.id])
             self.invalidate(value)
 
     @staticmethod
@@ -1431,6 +1636,15 @@ class Scanner:
                 Scanner.invalidate(item, seen)
         elif isinstance(value, Builtin) and value.name == "container method":
             Scanner.invalidate(value.receiver[0], seen)
+        elif isinstance(value, ResponseField) and value.field != "status":
+            Scanner.invalidate(value.response, seen)
+        elif isinstance(value, Response):
+            value.valid = False
+        elif isinstance(value, Builtin) and value.name in {
+            "response json",
+            "response method",
+        }:
+            Scanner.invalidate(value.receiver, seen)
 
     @staticmethod
     def invalidate_arguments(args, kwargs):
@@ -1468,6 +1682,29 @@ class Scanner:
                 return stopped, value
         return False, UNKNOWN
 
+    @staticmethod
+    def add_guard(env, check, branch):
+        if isinstance(check, StatusCheck):
+            fact = StatusCheck(check.response, check.equal == branch)
+            env[RESPONSE_GUARDS] = env.get(RESPONSE_GUARDS, frozenset()) | {fact}
+
+    @staticmethod
+    def contains_response(value, seen=None):
+        if seen is None:
+            seen = set()
+        if id(value) in seen:
+            return False
+        seen.add(id(value))
+        if response_value(value):
+            return True
+        if isinstance(value, Container):
+            value = value.values
+        if isinstance(value, dict):
+            value = list(value.values())
+        return isinstance(value, (list, tuple)) and any(
+            Scanner.contains_response(item, seen) for item in value
+        )
+
     def statement(self, stmt, module, env):
         if isinstance(stmt, ast.Return):
             return True, self.eval(stmt.value, module, env)
@@ -1484,7 +1721,8 @@ class Scanner:
             ):
                 self.assign(target, value, env, module)
         elif isinstance(stmt, ast.If):
-            test = known_truth(self.eval(stmt.test, module, env))
+            check = self.eval(stmt.test, module, env)
+            test = known_truth(check)
             if test is not UNKNOWN:
                 return self.block(
                     stmt.body if test else stmt.orelse,
@@ -1492,6 +1730,8 @@ class Scanner:
                     env,
                 )
             left, right = env.copy(), env.copy()
+            self.add_guard(left, check, True)
+            self.add_guard(right, check, False)
             with self.uncertain_flow():
                 a, av = self.block(stmt.body, module, left)
                 b, bv = self.block(stmt.orelse, module, right)
@@ -1501,6 +1741,14 @@ class Scanner:
                 env.update(left)
             else:
                 for key in left.keys() | right.keys():
+                    if key is RESPONSE_GUARDS:
+                        env[key] = left.get(key, frozenset()) & right.get(
+                            key, frozenset()
+                        )
+                        continue
+                    if key is PARTIAL_RETURN:
+                        env[key] = bool(left.get(key) or right.get(key))
+                        continue
                     lv, rv = left.get(key, UNKNOWN), right.get(key, UNKNOWN)
                     env[key] = (
                         lv
@@ -1508,14 +1756,23 @@ class Scanner:
                         or (isinstance(lv, (Text, Instance, Symbol)) and lv == rv)
                         else UNKNOWN
                     )
+            if a != b and any(isinstance(n, ast.Return) for n in ast.walk(stmt)):
+                env[PARTIAL_RETURN] = True
             return a and b, av if av is bv or isinstance(
                 av, Instance
             ) and av == bv else UNKNOWN
         elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            incoming = env.copy()
             for item in stmt.items:
                 value = self.eval(item.context_expr, module, env)
                 self.assign(item.optional_vars, value, env, module)
-            return self.block(stmt.body, module, env)
+            stopped, value = self.block(stmt.body, module, env)
+            # Unknown context managers may suppress exceptions before a guard or assignment.
+            env[RESPONSE_GUARDS] = incoming.get(RESPONSE_GUARDS, frozenset())
+            for key, bound in list(env.items()):
+                if bound is not incoming.get(key) and self.contains_response(bound):
+                    env[key] = UNKNOWN
+            return stopped, UNKNOWN if self.contains_response(value) else value
         elif isinstance(stmt, (ast.For, ast.While, ast.Try)):
             if isinstance(stmt, ast.For) and self.bounded_loop(stmt, module, env):
                 return self.block(stmt.orelse, module, env)
@@ -1524,10 +1781,18 @@ class Scanner:
         elif isinstance(stmt, ast.Expr):
             self.eval(stmt.value, module, env)
         elif isinstance(stmt, ast.Assert):
-            if self.eval(stmt.test, module, env) is False:
+            check = self.eval(stmt.test, module, env)
+            if check is False:
                 if self.replaying and not self.uncertain:
                     self.replay_aborted = True
                 return True, UNKNOWN
+            self.add_guard(env, check, True)
+            if (
+                isinstance(stmt.test, ast.Name)
+                and isinstance(check, Text)
+                and check.value == OPTION_TEXT
+            ):
+                env[stmt.test.id] = replace(check, value=OPTION_NONEMPTY)
         elif not isinstance(stmt, (ast.Pass, ast.Import, ast.ImportFrom)):
             self.diagnostic("unsupported statement", module, stmt)
             for child in ast.walk(stmt):
@@ -1616,15 +1881,44 @@ class Scanner:
             env.update(dict.fromkeys(assigned, UNKNOWN))
             return
         self.block(stmt.body, module, local)
+        if (
+            isinstance(stmt, ast.While)
+            and not self.response_entry
+            and self.budget > 0
+            and any(response_value(env.get(key, UNKNOWN)) for key in assigned)
+        ):
+            # Separately collect evidence from the first entry, before any back edge.
+            # Do not let first-iteration bindings escape the loop.
+            self.budget -= 1
+            self.response_entry = True
+            try:
+                self.block(stmt.body, module, env.copy())
+            finally:
+                self.response_entry = False
         for handler in getattr(stmt, "handlers", []):
-            self.block(handler.body, module, local.copy())
+            handler_env = local.copy()
+            handler_env[RESPONSE_GUARDS] = env.get(RESPONSE_GUARDS, frozenset())
+            for key in assigned:
+                if self.contains_response(handler_env.get(key)):
+                    handler_env[key] = UNKNOWN
+            self.block(handler.body, module, handler_env)
         self.block(stmt.orelse, module, local.copy())
         self.block(getattr(stmt, "finalbody", []), module, local.copy())
         env.update(dict.fromkeys(assigned, UNKNOWN))
+        if any(isinstance(n, ast.Return) for n in ast.walk(stmt)):
+            env[PARTIAL_RETURN] = True
 
     def attribute(self, value, attr):
         if isinstance(value, Container):
             return Builtin("container method", (value, attr))
+        if isinstance(value, Response):
+            if attr == "status_code":
+                return ResponseField(value, "status")
+            if attr == "json":
+                return Builtin("response json", value)
+            return Builtin("response method", value)
+        if isinstance(value, ResponseField) and value.field != "status":
+            return Builtin("response method", value)
         if self.projection:
             if isinstance(value, Choices):
                 return Choices(
@@ -1676,18 +1970,35 @@ class Scanner:
             return self.member(value, attr)
         if isinstance(value, Symbol):
             return self.symbol(Symbol(f"{value.name}.{attr}"))
-        if isinstance(value, Text) and attr == "format":
-            return Builtin("format", value)
+        if isinstance(value, Text):
+            if attr == "lower" and _option_text(value.value):
+                return Builtin("option lower", value)
+            if attr == "format":
+                return Builtin("format", value)
         if value is SESSION and attr in VERBS:
             return Builtin("http", attr.upper())
         if isinstance(value, Builtin) and value.name == "executor" and attr == "submit":
             return Builtin("submit")
         if isinstance(value, Builtin) and value.name == "namespace":
             return value.receiver.get(attr, UNKNOWN)
+        if (
+            isinstance(value, Builtin)
+            and value.name == "parsed datetime"
+            and attr == "strftime"
+        ):
+            return Builtin("parsed strftime", value.receiver)
         if isinstance(value, Builtin) and value.name == "fixture request":
+            if attr == "config":
+                return Builtin("pytest config")
             return (
                 value.receiver if attr == "param" else Symbol(f"pytest.request.{attr}")
             )
+        if (
+            isinstance(value, Builtin)
+            and value.name == "pytest config"
+            and attr == "getoption"
+        ):
+            return Builtin("pytest getoption")
         return UNKNOWN
 
     def variant_members(self, name, attr):
@@ -1978,6 +2289,25 @@ class Scanner:
 
     @staticmethod
     def lookup(owner, key):
+        if (
+            isinstance(owner, Text)
+            and _option_text(owner.value)
+            and isinstance(key, slice)
+            and key.start in (0, None)
+            and key.step in (1, None)
+            and type(key.stop) is int
+            and 0 <= key.stop <= TEXT_LIMIT
+        ):
+            # A bounded head slice can preserve a fixed prefix, but not a suffix
+            # following the first variable-width substitution.
+            prefix, marker, suffix = re.split(
+                f"({OPTION_TEXT}|{OPTION_NONEMPTY})", owner.value, 1
+            )
+            if suffix or not (not prefix or SEGMENT.fullmatch(prefix)):
+                return UNKNOWN
+            if key.stop <= len(prefix):
+                return Text(prefix[: key.stop], owner.templates)
+            return replace(owner, value=prefix + marker)
         if key is UNKNOWN:
             Scanner.invalidate(owner)
             return UNKNOWN
@@ -2004,7 +2334,41 @@ class Scanner:
             return result
         if isinstance(node, ast.Subscript):
             owner = self.eval(node.value, module, env)
-            return self.lookup(owner, self.subscript_key(node.slice, module, env))
+            key = self.subscript_key(node.slice, module, env)
+            if isinstance(owner, ResponseField) and owner.response.valid:
+                if owner.field == "body" and key == "metadata":
+                    return ResponseField(owner.response, "metadata")
+                if (
+                    owner.field == "metadata"
+                    and key == "name"
+                    and StatusCheck(owner.response, True)
+                    in env.get(RESPONSE_GUARDS, ())
+                ):
+                    return Text(
+                        RESPONSE_NAME, (owner.response.site, self.site(module, node))
+                    )
+            return self.lookup(owner, key)
+        if isinstance(node, ast.Compare) and len(node.ops) == 1:
+            left = self.eval(node.left, module, env)
+            right = self.eval(node.comparators[0], module, env)
+            if type(left) is int:
+                left, right = right, left
+            op = node.ops[0]
+            if (
+                isinstance(op, (ast.Eq, ast.NotEq))
+                and isinstance(left, ResponseField)
+                and left.field == "status"
+                and type(right) is int
+                and right == left.response.status
+            ):
+                check = StatusCheck(left.response, isinstance(op, ast.Eq))
+                guards = env.get(RESPONSE_GUARDS, ())
+                if check in guards:
+                    return True
+                if StatusCheck(check.response, not check.equal) in guards:
+                    return False
+                return check
+            return UNKNOWN
         if isinstance(node, ast.Dict):
             pairs = [
                 (self.eval(key, module, env), self.eval(value, module, env))
@@ -2074,12 +2438,21 @@ class Scanner:
                 and isinstance(args[1], Text)
             ):
                 return self.attribute(args[0], args[1].value)
-            return self.call(fn, args, kwargs, module, node)
+            return self.call(
+                fn,
+                args,
+                kwargs,
+                module,
+                node,
+                guards=env.get(RESPONSE_GUARDS, frozenset()),
+            )
         if isinstance(node, ast.JoinedStr):
             values = [self.eval(part, module, env) for part in node.values]
             if all(isinstance(value, Text) for value in values):
                 if sum(len(value.value) for value in values) > TEXT_LIMIT or any(
-                    "?" in value.value or "#" in value.value
+                    "?" in value.value
+                    or "#" in value.value
+                    or (_option_text(value.value) and not _route_insertion(value))
                     for part, value in zip(node.values, values)
                     if isinstance(part, ast.FormattedValue)
                 ):
@@ -2131,7 +2504,14 @@ class Scanner:
                     tuple(sorted(set(left.templates + right.templates))),
                     route_safe=left.route_safe
                     and right.route_safe
-                    and not self.projection,
+                    and (
+                        not self.projection
+                        or (
+                            (_option_text(left.value) or _option_text(right.value))
+                            and _route_insertion(left)
+                            and _route_insertion(right)
+                        )
+                    ),
                 )
             if all(
                 isinstance(value, Container)
@@ -2179,6 +2559,8 @@ class Scanner:
             return UNKNOWN if unknown else val
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
             val = self.eval(node.operand, module, env)
+            if isinstance(val, StatusCheck):
+                return StatusCheck(val.response, not val.equal)
             return not val if isinstance(val, bool) else UNKNOWN
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
             val = self.eval(node.operand, module, env)
@@ -2249,23 +2631,52 @@ class Scanner:
             self.invalidate(value)
         return UNKNOWN
 
-    def call(self, fn, args, kwargs, module, node):
+    def call(self, fn, args, kwargs, module, node, *, guards=frozenset()):
         if self.projection and isinstance(fn, Choices):
-            return self.call_variants(fn, args, kwargs, module, node)
+            return self.call_variants(fn, args, kwargs, module, node, guards)
         if isinstance(fn, Function):
             self.chain.append(self.site(module, node))
             try:
-                return self.invoke(fn, args, kwargs)
+                return self.invoke(fn, args, kwargs, guards=guards)
             finally:
                 self.chain.pop()
         if isinstance(fn, Builtin):
             if fn.name == "container method":
                 owner, name = fn.receiver
                 return self.container_call(owner, name, args, kwargs)
+            if fn.name in {"response json", "response method"}:
+                if fn.name == "response json" and not args and not kwargs:
+                    return ResponseField(fn.receiver, "body")
+                self.invalidate(fn.receiver)
+                self.invalidate_arguments(args, kwargs)
+                return UNKNOWN
             if fn.name == "super" and not args and not kwargs:
                 return Builtin("super instance", fn.receiver)
             if fn.name == "format":
                 return _format(fn.receiver, args, kwargs, self.projection)
+            if fn.name == "option lower" and not args and not kwargs:
+                return replace(fn.receiver, value=fn.receiver.value.lower())
+            if (
+                fn.name == "pytest getoption"
+                and len(args) == 1
+                and not kwargs
+                and isinstance(args[0], Text)
+                and args[0].value in self.string_options
+            ):
+                return Text(OPTION_TEXT, (self.site(module, node),))
+            if (
+                fn.name == "parsed strftime"
+                and len(args) == 1
+                and not kwargs
+                and isinstance(args[0], Text)
+                and NUMERIC_DATE_FORMAT.fullmatch(args[0].value)
+            ):
+                parsed, sites = fn.receiver
+                fmt = args[0].value
+                sites += (self.site(module, node),)
+                if parsed is None and "%" in fmt:
+                    return Text(SYMBOLIC_SEGMENT, sites, date_format=fmt)
+                return Text(parsed.strftime(fmt) if parsed is not None else fmt, sites)
             if fn.name == "keyword mutation":
                 name, values = fn.receiver
                 if name == "update" and not args:
@@ -2278,6 +2689,11 @@ class Scanner:
                 if self.replaying:
                     return UNKNOWN
                 text = args[0] if args else kwargs.get("url")
+                self.invalidate_arguments(args, kwargs)
+                if self.response_entry and not (
+                    isinstance(text, Text) and RESPONSE_NAME in text.value
+                ):
+                    return self.response(fn.receiver, text, args, kwargs, module, node)
                 if self.projection:
                     # Session.get accepts params as the second positional argument.
                     self.record_steve(
@@ -2288,8 +2704,14 @@ class Scanner:
                         node,
                     )
                 else:
+                    if (
+                        isinstance(text, Text)
+                        and _option_text(text.value)
+                        and ({None, "params"} & kwargs.keys() or len(args) > 1)
+                    ):
+                        text = UNKNOWN
                     self.record(fn.receiver, text, module, node)
-                return UNKNOWN
+                return self.response(fn.receiver, text, args, kwargs, module, node)
             if fn.name == "version dispatch":
                 self.diagnostic("manager version dispatch", module, node)
             if fn.name == "submit" and args and isinstance(args[0], Function):
@@ -2337,16 +2759,40 @@ class Scanner:
             if fn.name in ("datetime.datetime.now", "datetime.datetime.utcnow"):
                 return Symbol("static_datetime")
             if (
+                fn.name == "datetime.datetime.strptime"
+                and len(args) == 2
+                and not kwargs
+                and all(isinstance(arg, Text) for arg in args)
+            ):
+                source, fmt = args
+                if NUMERIC_DATE_FORMAT.fullmatch(fmt.value) and "%" in fmt.value:
+                    try:
+                        sample = (
+                            datetime(2004, 12, 31, 23, 58, 59, 123456).strftime(
+                                fmt.value
+                            )
+                            if source.date_format == fmt.value
+                            else source.value
+                        )
+                        parsed = datetime.strptime(sample, fmt.value)
+                    except (ValueError, OverflowError, re.error):
+                        return UNKNOWN
+                    sites = source.templates + (self.site(module, node),)
+                    return Builtin(
+                        "parsed datetime",
+                        (None if source.date_format else parsed, sites),
+                    )
+            if (
                 fn.name == "static_datetime.strftime"
-                and args
+                and len(args) == 1
+                and not kwargs
                 and isinstance(args[0], Text)
             ):
                 fmt = args[0].value
-                if (
-                    re.fullmatch(r"(?:[A-Za-z0-9_.~-]|%[YymdHMSf])+", fmt)
-                    and "%" in fmt
-                ):
-                    return Text(SYMBOLIC_SEGMENT, (self.site(module, node),))
+                if NUMERIC_DATE_FORMAT.fullmatch(fmt) and "%" in fmt:
+                    return Text(
+                        SYMBOLIC_SEGMENT, (self.site(module, node),), date_format=fmt
+                    )
                 if SEGMENT.fullmatch(fmt) and fmt not in (".", ".."):
                     return Text(fmt)
             if fn.name in (
@@ -2365,14 +2811,16 @@ class Scanner:
                 self.diagnostic("unresolved receiver or call", module, node)
         return UNKNOWN
 
-    def call_variants(self, fn, args, kwargs, module, node):
+    def call_variants(self, fn, args, kwargs, module, node, guards):
         """Only retain projected operations common to every manager alternative."""
         outer_hits, outer_unplaced = self.result.steve, self.result.unplaced_steve
         runs, unplaced, values = [], [], []
         try:
             for member in fn.values:
                 self.result.steve, self.result.unplaced_steve = {}, {}
-                values.append(self.call(member, args, kwargs, module, node))
+                values.append(
+                    self.call(member, args, kwargs, module, node, guards=guards)
+                )
                 runs.append(self.result.steve_evidence())
                 unplaced.append(self.result.unplaced_steve)
         finally:
@@ -2432,6 +2880,62 @@ class Scanner:
                 evidence
             )
 
+    @staticmethod
+    def native_item_selector(parts):
+        """Item-only text cannot stand in for route structure or namespace."""
+        if not any(_item_text(part) for part in parts):
+            return True
+        prefix = {"api": 2, "apis": 3}.get(parts[0])
+        if not prefix or any(_item_text(part) for part in parts[:-1]):
+            return False
+        if _option_text(parts[-1]) and (
+            not _nonempty_item(parts[-1])
+            or not all(SEGMENT.fullmatch(part) for part in parts[:-1])
+        ):
+            return False
+        tail = parts[prefix:]
+        return len(tail) == 2 or (len(tail) == 4 and tail[0] == "namespaces")
+
+    def response(self, method, text, args, kwargs, module, node):
+        if (
+            not self.response_statuses
+            or method not in {"GET", "POST"}
+            or not isinstance(text, Text)
+            or not text.route_safe
+            or text.value.startswith("//")
+            or len(args) > 1
+            or (args and "url" in kwargs)
+            or kwargs.keys() - {"url", "json", "data", "timeout"}
+            or "?" in text.value
+            or "#" in text.value
+        ):
+            return UNKNOWN
+        route = "/" + text.value.lstrip("/")
+        if route.endswith("/") and text.masked.endswith("/"):
+            route = route[:-1]
+        parts = _parts(route)
+        if route.endswith("/") or not all(
+            part not in {".", ".."}
+            and (SEGMENT.fullmatch(part) or _symbolic_part(part))
+            for part in parts
+        ):
+            return UNKNOWN
+        if parts[:2] == ["v1", "harvester"] or parts[:1] == ["v1"]:
+            offset = 2 if parts[:2] == ["v1", "harvester"] else 1
+            if method != "POST" or len(parts) != offset + 2:
+                return UNKNOWN
+            group, _, resource = parts[offset].rpartition(".")
+            if group != "harvesterhci.io" or resource in STEVE_CUSTOM_RESOURCES:
+                return UNKNOWN
+            result = _steve_match(method, text, self.response_steve_index, False)
+            identity = result[0] if result is not None else None
+        elif self.native_item_selector(parts):
+            identity, _ = _match(method, route, self.identities)
+        else:
+            return UNKNOWN
+        status = self.response_statuses.get(identity)
+        return Response(status, self.site(module, node)) if status else UNKNOWN
+
     def record(self, method, text, module, node):
         """Classify a request at a verified Harvester HTTP call site."""
 
@@ -2455,6 +2959,15 @@ class Scanner:
             route.endswith("/")
             or not all(SEGMENT.fullmatch(p) or _symbolic_part(p) for p in parts)
             or any(p in (".", "..") for p in parts)
+            or (parts[0] in {"api", "apis"} and not self.native_item_selector(parts))
+            or (
+                _option_text(text.value)
+                and (
+                    parts[0] not in {"api", "apis"}
+                    or path != text.value
+                    or not text.route_safe
+                )
+            )
         ):
             unresolved_request("unsupported route shape")
             return
