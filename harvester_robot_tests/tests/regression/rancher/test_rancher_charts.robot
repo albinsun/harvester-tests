@@ -42,6 +42,7 @@ Test Harvester CSI Driver Chart On Imported RKE2 Cluster
     [Tags]     import    chart    csi    p2
     [Documentation]    Tests the Harvester CSI Driver chart from Rancher Apps
     Given Import cluster should be ready
+    Skip   Deprecate CSI Driver and Cloud Provider Charts from rancher-charts, see https://github.com/harvester/harvester/issues/11999
     When Harvester CSI driver chart is installed on single node import cluster
     Then Harvester CSI driver should be ready    ${IMPORT_CLUSTER_ID}
     When CSI workload is deployed on single node import cluster
@@ -73,6 +74,7 @@ Test Harvester Cloud Provider Chart On Imported RKE2 Cluster
     [Tags]     import    chart    cloudprovider    p2
     [Documentation]    Tests the Harvester Cloud Provider chart from Rancher Apps
     Given Import cluster should be ready
+    Skip   Deprecate CSI Driver and Cloud Provider Charts from rancher-charts, see https://github.com/harvester/harvester/issues/11999
     When Harvester cloud provider chart is installed on single node import cluster
     Then Harvester cloud provider should be ready    ${IMPORT_CLUSTER_ID}
     When Cloud provider workloads are deployed on single node import cluster
